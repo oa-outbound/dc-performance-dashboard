@@ -3200,7 +3200,7 @@
   // (results) is derived: booked DCs, show-up, tardiness and absences. Section B
   // (competencies) is judgement and stays with the evaluator, with AI only drafting the
   // supporting examples from logged coaching notes.
-  const PAF_POSITION = 'Business Development Representative';
+  const PAF_POSITION = 'Sales Development Representative';
   const PAF_DEPT     = 'Sales Development - Outbound';
   const PAF_PASS     = 3.00;
   const PAF_GOALS    = { showup:80, dcs:40 };
@@ -4398,115 +4398,173 @@
     } finally { btn.disabled = false; btn.textContent = 'Draft with AI ✨'; }
   }
 
+  // Printable copy laid out like the company Performance Appraisal Form HR keeps on file
+  // (letterhead on every page, info block, Sections A to G, rating scale, signatures).
+  // The Weight column shows the weights this dashboard actually scores with, so the weighted
+  // scores add up to the same Section A, Section B and overall figures shown on screen.
   function pafPrint(){
     if (!_pafState) return;
     const S = _pafState, M = S.M, SC = pafScores();
-    const g = function(k){ return esc(S.text[k] || ''); };
-    const n2 = function(v){ return v == null ? '&mdash;' : v.toFixed(2); };
-    const rv = function(k, word){ const v = pafVal(k); return v == null ? word : v + ' &mdash; ' + PAF_GRADE[v]; };
-    const band = function(rows){ return rows.map(function(r,i){ return (5-i) + ' = ' + r[1]; }).join('  &middot;  '); };
-    const GUIDE = {
-      showup:       band(PAF_STD.showup.rows),
-      productivity: band(PAF_STD.dcs.rows),
-      teamshowup:   band(PAF_STD.showup.rows),
-      teamdcs:      band(PAF_STD.dcs.rows),
-      coverage:     band(PAF_TL_STD.coverage.rows),
-      cadence:      band(PAF_TL_STD.cadence.rows),
-      tardiness:    PAF_TARDY_ROWS.map(function(r){ return r[0] + ' = ' + r[1]; }).join('  &middot;  '),
-      absences:     PAF_ABSENT_ROWS.map(function(r){ return r[0] + ' = ' + r[1]; }).join('  &middot;  ')
+    const tl = pafIsTl();
+    const txt = function(k){ return esc(S.text[k] || ''); };
+    const n2 = function(v){ return v == null ? '' : (Math.round(v * 100) / 100).toString(); };
+    const pct = function(w){ const p = Math.round(w * 1000) / 10; return (p % 1 === 0 ? p.toFixed(0) : p.toFixed(1)) + '%'; };
+    const asset = function(p){ try { return new URL(p, location.href).href; } catch(e){ return p; } };
+    const name = (!tl && typeof clLegalName === 'function') ? clLegalName(M.name) : M.name;
+    const rater = tl ? '' : (scTLName(M.teamId) || '');
+    const today = new Date().toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'});
+    const period = pafPeriodLabel(M).replace(' to ', ' - ');
+
+    const info = '<table class="info">'
+      + '<tr><td class="k">Employee’s/Trainee’s Name:</td><td class="v">' + esc(name) + '</td><td class="k">Date Appraised:</td><td class="v">' + today + '</td></tr>'
+      + '<tr><td class="k">Position Title:</td><td class="v">' + esc(tl ? (M.role || 'Team Leader') : PAF_POSITION) + '</td><td class="k">Appraisal Period:</td><td class="v">' + esc(period) + '</td></tr>'
+      + '<tr><td class="k">Department/LOB:</td><td class="v">' + esc(PAF_DEPT) + '</td><td class="k">Rater/Evaluator’s Name:</td><td class="v">' + esc(rater) + '</td></tr>'
+      + '</table>';
+
+    // Grade / Range list for one Section A metric.
+    const STD = { showup:PAF_STD.showup.rows, productivity:PAF_STD.dcs.rows, teamshowup:PAF_STD.showup.rows,
+                  teamdcs:PAF_STD.dcs.rows, coverage:PAF_TL_STD.coverage.rows, cadence:PAF_TL_STD.cadence.rows };
+    const grades = function(k){
+      let rows, head = 'Range';
+      if (k === 'tardiness'){ rows = PAF_TARDY_ROWS.map(function(r){ return [r[0], r[1]]; }); head = 'Average/Month'; }
+      else if (k === 'absences'){ rows = PAF_ABSENT_ROWS.map(function(r){ return [r[0], r[1]]; }); head = 'Average/Month'; }
+      else rows = (STD[k] || [[],[],[],[],[]]).map(function(r, i){ return [5 - i, r[1] || PAF_GRADE[5 - i]]; });
+      return '<table class="gr"><tr><th>Grade</th><th>' + head + '</th></tr>'
+        + rows.map(function(r){ return '<tr><td class="g">' + r[0] + '</td><td>' + esc(r[1]) + '</td></tr>'; }).join('') + '</table>';
     };
-    const guideLine = function(k){ return GUIDE[k] ? '<div class="gd">' + GUIDE[k] + '</div>' : ''; };
+    const ratingCells = function(k, w){
+      const v = pafVal(k);
+      return '<td class="w">' + pct(w) + '</td><td class="ex">' + txt('ex_' + k) + '</td>'
+        + '<td class="rt">' + (v == null ? '' : v) + '</td><td class="ws">' + (v == null ? '' : n2(v * w)) + '</td>';
+    };
+
+    // Section A. Each objective carries an equal share of the section and a two-metric objective
+    // splits its share evenly, which is exactly how pafScores() averages them.
+    const groups = pafGroupsDef(), gw = 1 / groups.length;
     let aRows = '';
-    pafGroupsDef().forEach(function(grp, gi){
+    groups.forEach(function(grp, gi){
       if (grp.items.length === 1){
         const k = grp.items[0];
-        aRows += '<tr><td><b>' + (gi+1) + '. ' + esc(grp.label) + '</b><div class="sb">' + esc(pafItemsDef()[k].desc) + '</div>' + guideLine(k) + '</td><td class="c">' + rv(k, 'not entered') + '</td><td class="ex">' + g('ex_' + k) + '</td></tr>';
+        aRows += '<tr><td class="kp"><div class="t">' + (gi+1) + '. ' + esc(grp.label) + '</div><div class="d">' + esc(pafItemsDef()[k].desc) + '</div></td>'
+          + '<td class="gc">' + grades(k) + '</td>' + ratingCells(k, gw) + '</tr>';
         return;
       }
-      aRows += '<tr class="grp"><td>' + (gi+1) + '. ' + esc(grp.label) + '</td><td class="c">' + n2(SC.groups[gi]) + '</td><td></td></tr>';
-      grp.items.forEach(function(k){
-        aRows += '<tr><td class="ind">' + esc(pafItemsDef()[k].label) + '<div class="sb">' + esc(pafItemsDef()[k].desc) + '</div>' + guideLine(k) + '</td><td class="c">' + rv(k, 'not entered') + '</td><td class="ex">' + g('ex_' + k) + '</td></tr>';
+      aRows += '<tr class="gh"><td colspan="2"><div class="t">' + (gi+1) + '. ' + esc(grp.label) + '</div></td><td></td><td></td><td class="rt"></td><td></td></tr>';
+      grp.items.forEach(function(k, ii){
+        aRows += '<tr><td class="kp"><div class="t">' + 'abcdef'[ii] + ') ' + esc(pafItemsDef()[k].label) + '</div><div class="d">' + esc(pafItemsDef()[k].desc) + '</div></td>'
+          + '<td class="gc">' + grades(k) + '</td>' + ratingCells(k, gw / grp.items.length) + '</tr>';
       });
     });
-    aRows += '<tr class="tot"><td>SECTION A AVERAGE</td><td class="c">' + n2(SC.a) + '</td><td></td></tr>';
-    let bRows = pafBDef().map(function(r, i){
-      const v = pafVal(r.key);
-      return '<tr><td>' + (i+1) + '. ' + esc(r.label) + '<div class="sb">' + esc(r.desc) + '</div></td>'
-        + '<td class="c">' + rv(r.key, 'not rated')
-        + (v ? '<div class="gd" style="text-align:left">' + esc(r.std[v]) + '</div>' : '') + '</td>'
-        + '<td class="ex">' + g('ex_' + r.key) + '</td></tr>';
+    aRows += '<tr class="tot"><td colspan="2">Total Results</td><td class="w">50%</td><td></td><td></td><td class="ws">' + n2(SC.a) + '</td></tr>';
+
+    const bDef = pafBDef(), bw = 1 / bDef.length;
+    let bRows = bDef.map(function(r, i){
+      return '<tr><td class="kp"><div class="t">' + (i+1) + '. ' + esc(r.label) + '</div><div class="d">' + esc(r.desc) + '</div>'
+        + '<div class="t" style="margin-top:4px">Grade Factors</div>'
+        + [5,4,3,2,1].map(function(gr){ return '<div class="gf">' + gr + ' ' + PAF_GRADE[gr] + '</div>'; }).join('') + '</td>'
+        + ratingCells(r.key, bw) + '</tr>';
     }).join('');
-    bRows += '<tr class="tot"><td>SECTION B AVERAGE</td><td class="c">' + n2(SC.b) + '</td><td></td></tr>';
-    const trig = pafTriggers();
-    const sec = function(t, k){ return '<div class="sec">' + t + '</div><div class="box">' + g(k) + '</div>'; };
-    const html = '<!doctype html><html><head><meta charset="utf-8"><title>PAF ' + esc(M.name) + '</title><style>'
-      + 'body{font-family:Arial,Helvetica,sans-serif;color:#111;margin:26px;font-size:11px}'
-      + 'h1{font-size:15px;text-align:center;margin:0 0 4px}'
-      + '.sub{text-align:center;color:#555;font-size:10.5px;margin-bottom:14px}'
-      + 'table{width:100%;border-collapse:collapse;margin-bottom:12px}'
-      + 'td,th{border:1px solid #888;padding:5px 6px;vertical-align:top}'
-      + 'th{background:#1F4E9C;color:#fff;font-size:10px;text-align:left}'
-      + '.hdr b{display:inline-block;min-width:118px}'
-      + '.grp td{background:#EEF2FA;font-weight:bold}'
-      + '.ind{padding-left:22px}'
-      + '.c{width:22%;text-align:center}.ex{width:44%;white-space:pre-wrap}'
-      + '.tot td{background:#1F4E9C;color:#fff;font-weight:bold}'
-      + '.sec{background:#1F4E9C;color:#fff;font-weight:bold;padding:4px 6px;font-size:10px;margin-top:10px}'
-      + '.box{border:1px solid #888;border-top:none;min-height:46px;padding:6px;white-space:pre-wrap}'
-      + '.final{border:2px solid #1F4E9C;padding:8px 10px;margin-bottom:12px}'
-      + '.final .big{font-size:20px;font-weight:bold}'
-      + '.sb{color:#555;font-weight:normal;font-size:10px;margin-top:2px}'
-      + '.gd{color:#666;font-size:9.5px;margin-top:3px;line-height:1.45}'
-      + '.pb{page-break-before:always}'
-      + '.sign{margin-top:30px}.sign div{margin-top:26px;border-top:1px solid #333;padding-top:4px;font-size:10px;width:62%}'
-      + '@media print{body{margin:12mm}}'
+    bRows += '<tr class="tot"><td>Total for COMPETENCIES</td><td class="w">50%</td><td></td><td></td><td class="ws">' + n2(SC.b) + '</td></tr>'
+      + '<tr class="tot"><td>Overall Total: A. RESULTS + B. COMPETENCIES</td><td class="w">100%</td><td></td><td></td><td class="ws">' + n2(SC.total) + '</td></tr>';
+
+    const cats = [['5','Outstanding'],['4.0 - 4.99','Exceeds Expectations'],['3.0 - 3.99','Meets Expectations'],['2.0 - 2.99','Below Expectations'],['Below 2','Needs Improvement']];
+    const secC = '<table class="frm sum"><tr><th class="bar" colspan="4">C. SUMMARY OF RATINGS</th></tr>'
+      + '<tr><td class="c" style="width:23%">RESULTS<br>COMPETENCIES<br>TOTAL</td>'
+      + '<td class="c" style="width:18%">Weighted Score (A)<br>Weighted Score (B)<br>&nbsp;</td>'
+      + '<td class="c" style="width:13%">' + (n2(SC.a) || '&nbsp;') + '<br>' + (n2(SC.b) || '&nbsp;') + '<br>' + (n2(SC.total) || '&nbsp;') + '</td>'
+      + '<td style="padding:0"><table class="cat"><tr><td colspan="2" class="c">Rating Category:</td></tr>'
+      + cats.map(function(c){ const on = SC.category === c[1];
+          return '<tr' + (on ? ' class="on"' : '') + '><td class="c">' + c[0] + '</td><td class="c">' + c[1] + '</td></tr>'; }).join('')
+      + '</table></td></tr></table>';
+    const box = function(t, k){ return '<table class="frm"><tr><th class="bar">' + t + '</th></tr><tr><td class="box">' + txt(k) + '</td></tr></table>'; };
+
+    const scale = '<div class="rsh">Rating Scale Reference:</div><table class="frm rs">'
+      + '<tr><td class="c">5 - Outstanding</td><td class="c">4 - Exceeds Expectations</td><td class="c">3 - Meets Expectations</td><td class="c">2 - Needs Improvement</td></tr>'
+      + '<tr><td>Consistently demonstrates work habits and mindset that is above and beyond expectations. This is the highest level of performance that can be attained.</td>'
+      + '<td>Frequently demonstrates work habits and mindset that is beyond expectations. Minimal supervision required.</td>'
+      + '<td>Satisfactorily demonstrates expected work habits and mindset. Normal guidance and supervision are required.</td>'
+      + '<td>Occasionally fails to meet and demonstrate appropriate work habits. Performance must improve to meet expectations of position.</td></tr></table>';
+    const sign = '<table class="sig"><tr>'
+      + '<td><div class="nm">' + esc(name) + ' - ' + today + '</div><div class="ln">Employee’s Name &amp; Signature / Date</div></td><td class="gap"></td>'
+      + '<td><div class="nm">' + (rater ? esc(rater) + ' - ' + today : '&nbsp;') + '</div><div class="ln">Rater/Evaluator’s Name &amp; Signature / Date</div></td>'
+      + '</tr></table>';
+
+    // Every page group repeats the letterhead through the table's thead/tfoot spacers, so a
+    // section that runs onto a second sheet still clears the header and footer artwork.
+    const page = function(inner, first){
+      return '<table class="pg' + (first ? ' first' : '') + '"><thead><tr><td><div class="sp-top"></div></td></tr></thead>'
+        + '<tfoot><tr><td><div class="sp-bot"></div></td></tr></tfoot><tbody><tr><td>' + inner + '</td></tr></tbody></table>';
+    };
+    const head = function(cols){ return '<tr>' + cols.map(function(c){ return '<th' + (c[1] ? ' style="width:' + c[1] + '"' : '') + (c[2] ? ' colspan="' + c[2] + '"' : '') + '>' + c[0] + '</th>'; }).join('') + '</tr>'; };
+
+    const html = '<!doctype html><html><head><meta charset="utf-8"><title>Performance Assessment Form - ' + esc(name) + '</title>'
+      + '<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;700&display=swap" rel="stylesheet">'
+      + '<style>'
+      + '@page{size:letter portrait;margin:0}'
+      + '*{-webkit-print-color-adjust:exact;print-color-adjust:exact;box-sizing:border-box}'
+      + 'html,body{margin:0;padding:0;background:#fff}'
+      + 'body{font-family:"Open Sans",Calibri,Arial,sans-serif;color:#000;font-size:10px;line-height:1.35}'
+      + '.lh-top,.lh-bot{position:fixed;left:0;width:8.5in;display:block;z-index:5}'
+      + '.lh-top{top:0}.lh-bot{bottom:0}'
+      + '.pg{width:100%;border-collapse:collapse}.pg>tbody>tr>td,.pg>thead>tr>td,.pg>tfoot>tr>td{padding:0 0.15in}'
+      + '.pg+.pg{break-before:page}'
+      + '.sp-top{height:1.62in}.sp-bot{height:1.3in}'
+      + 'h1{text-align:center;font-size:17px;margin:0 0 10px;letter-spacing:.2px}'
+      + '.info{width:100%;border-collapse:collapse;margin-bottom:4px}.info td{padding:1px 2px;font-size:9.5px}'
+      + '.info .k{font-weight:700;width:20%}.info .v{text-align:center;width:30%}'
+      + 'table.frm{width:100%;border-collapse:collapse;border:1.5px solid #000;margin-bottom:0}'
+      + '.frm td,.frm th{border:1.2px solid #000;padding:3px 4px;vertical-align:middle}'
+      + '.frm th{background:#3366CC;color:#fff;font-weight:700;font-size:10px;text-align:center;padding:3px 4px}'
+      + '.frm th.bar{font-size:12px;padding:4px}'
+      + '.frm tr{break-inside:avoid}'
+      + '.kp .t{font-weight:700;font-size:11px}.kp .d{font-size:9.5px;margin-top:1px}.kp{vertical-align:top!important}'
+      + '.gf{font-size:9.5px;margin-top:2px}'
+      + '.gc{vertical-align:top!important;padding:2px 4px!important}'
+      + 'table.gr{border-collapse:collapse;width:100%}table.gr td,table.gr th{border:none;background:none;color:#000;text-align:left;padding:1px 3px;font-size:9.5px}'
+      + 'table.gr th{font-weight:700}table.gr td.g{width:34px;text-align:center}'
+      + '.w{text-align:center;width:7%}.ex{text-align:center;white-space:pre-wrap;font-size:9.5px;width:30%}'
+      + '.rt{text-align:center;background:#E6E6E6;width:7%}.ws{text-align:center;width:11%}'
+      + '.gh td{padding:3px 4px}.gh .t{font-weight:700;font-size:11px}'
+      + '.tot td{background:#3366CC;color:#fff;font-weight:700;text-align:center}'
+      + '.c{text-align:center}'
+      + '.sum td{font-size:11px;line-height:1.75}'
+      + 'table.cat{width:100%;border-collapse:collapse}table.cat td{border:none;border-left:1.2px solid #000;font-size:11px;line-height:1.45;padding:0 4px}'
+      + 'table.cat td:first-child{border-left:none}table.cat tr:first-child td{border-bottom:1.2px solid #000;padding:4px}'
+      + 'table.cat tr.on td{font-weight:700}'
+      + '.box{height:1.05in;vertical-align:middle;text-align:center;white-space:pre-wrap;font-size:10.5px}'
+      + '.frm+.frm{border-top:none}'
+      + '.rsh{font-weight:700;font-size:11.5px;margin:12px 0 3px}'
+      + '.rs td{vertical-align:top;text-align:justify;font-size:10.5px;width:25%}.rs tr:first-child td{text-align:center;font-size:11px;vertical-align:middle}'
+      + '.rs tr:nth-child(2) td{height:1.25in}'
+      + 'table.sig{width:100%;border-collapse:collapse;margin-top:0.75in}table.sig td{vertical-align:bottom;width:48%}table.sig td.gap{width:4%}'
+      + '.sig .nm{font-weight:700;text-align:center;font-size:11.5px;padding-bottom:2px}'
+      + '.sig .ln{border-top:1.5px solid #000;text-align:center;font-size:11.5px;padding-top:3px}'
       + '</style></head><body>'
-      + '<h1>PERFORMANCE APPRAISAL &mdash; SUMMARY OF RATINGS</h1>'
-      + '<div class="sub">Scale: 5 Outstanding | 4 Exceeds Expectations | 3 Meets Expectations | 2 Needs Improvement | 1 Unacceptable<br>'
-      + (pafIsTl()
-          ? 'Team goals: ' + PAF_GOALS.showup + '% show-up rate | ' + PAF_GOALS.dcs + ' discovery calls per rep per month | every rep coached, 2 sessions a month each</div>'
-          : 'Goals: ' + PAF_GOALS.showup + '% show-up rate | ' + PAF_GOALS.dcs + ' discovery calls per month</div>')
-      + '<table class="hdr"><tr><td><b>Employee:</b> ' + esc(M.name) + '</td><td><b>Review period:</b> ' + esc(pafPeriodLabel(M)) + '</td></tr>'
-      + '<tr><td><b>Position:</b> ' + esc(pafIsTl() ? (M.role || 'Team Leader') : PAF_POSITION) + '</td><td><b>Rated by:</b> ' + esc(pafIsTl() ? '' : (scTLName(M.teamId) || '')) + '</td></tr>'
-      + '<tr><td><b>Department/LOB:</b> ' + esc(PAF_DEPT) + ' &middot; ' + esc(M.team) + '</td><td><b>Date appraised:</b> ' + new Date().toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'}) + '</td></tr></table>'
-      + '<table><tr><th colspan="3">A. PERFORMANCE OBJECTIVES AND RESULTS</th></tr>'
-      + '<tr><th>Area</th><th>Rating</th><th>Specific examples</th></tr>' + aRows + '</table>'
-      + '<table><tr><th colspan="3">B. PERFORMANCE FACTORS</th></tr>'
-      + '<tr><th>Area</th><th>Rating</th><th>Specific examples</th></tr>' + bRows + '</table>'
-      + '<div class="final"><div style="display:flex;justify-content:space-between"><span><b>FINAL PAF SCORE</b> (mean of Section A and Section B)</span><span class="big">' + n2(SC.total) + '</span></div>'
-      + '<div style="display:flex;justify-content:space-between;margin-top:3px"><span>Pass mark ' + PAF_PASS.toFixed(2) + '</span><span><b>' + (SC.result || 'INCOMPLETE') + (SC.category ? ' &middot; ' + esc(SC.category) : '') + '</b></span></div></div>'
-      + '<div class="sec">NOTES AND REVIEW TRIGGERS</div><div class="box">'
-      + (trig.length ? '<ul style="margin:0;padding-left:16px">' + trig.map(function(t){ return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>'
-                     : 'Nothing flagged: every metric and factor is rated and at or above its mark.') + '</div>'
-      + sec('ACCOMPLISHMENTS (Awards, Recognitions and Citations)','accomplishments')
-      + sec('COMPETENCIES, SKILLS AND KNOWLEDGE TO BE FURTHER DEVELOPED','develop')
-      + sec('DEVELOPMENTAL PLANS (Targets for the next review period)','plans')
-      + sec('COMMENTS','comments')
-      + '<div class="pb"></div>'
-      + '<div class="sec">GRADING GUIDE &mdash; SD OPERATIONS GROUP</div>'
-      + '<div class="box" style="min-height:0">'
-        + '<p style="margin:0 0 6px"><b>Scale</b> 5 Outstanding &middot; 4 Exceeds Expectations &middot; 3 Meets Expectations &middot; 2 Needs Improvement &middot; 1 Unacceptable. '
-        + '<b>Goals</b> ' + PAF_GOALS.showup + '% show-up rate, ' + PAF_GOALS.dcs + ' discovery calls per month. '
-        + 'The goal and the pass line are different numbers: grade 3 is the pass line for each objective.</p>'
-        + '<p style="margin:0 0 8px"><b>How the score is computed.</b> ' + (pafIsTl()
-            ? 'Team Performance, Coaching and Attendance carry equal weight, so neither the team’s results nor the leader’s own attendance can outweigh the other. Team Performance is the mean of team show-up and team productivity, Coaching the mean of coverage and sessions delivered, and Attendance the mean of tardiness and absences. '
-            : 'Quality of Work, Productivity and Attendance carry equal weight, so attendance cannot outweigh output. Attendance is the mean of tardiness and absences. ')
-        + 'Section A is the mean of the three objectives, Section B the mean of the four factors, and the final score the mean of the two sections. '
-        + '<b>3.00 is a gate, not a weighting:</b> at or above 3.00 passes, and below 3.00 does not, decided on the case rather than by rounding up.</p>'
-        + pafAKeysDef().map(function(k){
-            return '<p style="margin:0 0 4px"><b>' + esc(pafItemsDef()[k].label) + '</b><br><span style="color:#555">' + GUIDE[k] + '</span></p>';
-          }).join('')
-        + pafBDef().map(function(r){
-            return '<p style="margin:8px 0 0"><b>' + esc(r.label) + '</b> &mdash; ' + esc(r.desc) + '<br>'
-              + [5,4,3,2,1].map(function(gr){ return '<span style="color:#555"><b>' + gr + '</b> ' + esc(r.std[gr]) + '</span>'; }).join('<br>') + '</p>';
-          }).join('')
-      + '</div>'
-      + '<div class="sign"><div>Employee signature / Date</div><div>Rated by / Date</div><div>Approved by / Date</div></div>'
+      + '<img class="lh-top" src="' + asset('assets/paf-letterhead-top.png') + '" alt="">'
+      + '<img class="lh-bot" src="' + asset('assets/paf-letterhead-bottom.png') + '" alt="">'
+      + page('<h1>PERFORMANCE APPRAISAL FORM</h1>' + info
+          + '<table class="frm"><tr><th class="bar" colspan="6">A. PERFORMANCE OBJECTIVES AND RESULTS</th></tr>'
+          + head([['KPIs AND GOALS','',2],['Weight'],['Specific examples'],['Rating'],['Weighted Score']]) + aRows + '</table>', true)
+      + page(info + '<table class="frm"><tr><th class="bar" colspan="5">B. COMPETENCIES</th></tr>'
+          + head([['Area','38%'],['Weight'],['Specific examples','34%'],['Rating'],['Weighted Score']]) + bRows + '</table>')
+      + page(info + secC
+          + box('D. ACCOMPLISHMENTS (Awards, Recognitions and Citations)', 'accomplishments')
+          + box('E. COMPETENCIES, SKILLS AND KNOWLEDGE TO BE FURTHER DEVELOPED', 'develop')
+          + box('F. DEVELOPMENTAL PLANS (Targets for the next review period).', 'plans')
+          + box('G. COMMENTS', 'comments'))
+      + page(info + scale + sign)
       + '</body></html>';
     const w = window.open('', '_blank');
     if (!w){ alert('Allow pop-ups for this site to open the printable form.'); return; }
     w.document.write(html); w.document.close(); w.focus();
-    setTimeout(function(){ try { w.print(); } catch(e){} }, 350);
+    // Wait for the letterhead images and the font, or the first sheet prints without them.
+    const go = function(){ try { w.print(); } catch(e){} };
+    const imgs = Array.prototype.slice.call(w.document.images).map(function(im){
+      return im.complete ? Promise.resolve() : new Promise(function(res){ im.onload = im.onerror = res; });
+    });
+    const fonts = (w.document.fonts && w.document.fonts.ready) ? w.document.fonts.ready : Promise.resolve();
+    Promise.race([Promise.all(imgs.concat([fonts])), new Promise(function(res){ setTimeout(res, 2500); })])
+      .then(function(){ setTimeout(go, 150); });
   }
 
   // ── LEADER IMPACT ─────────────────────────────────────────────────────────
