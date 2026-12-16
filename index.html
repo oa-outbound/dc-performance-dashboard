@@ -3263,12 +3263,15 @@
       : 'Leads booked per day cannot be worked out: no attendance records, so no count of days worked';
     return pafProdNum(M.prod) + ' leads booked per day' + (M.tl ? ' per rep' : '') + ' (' + M.leads + ' lead' + (M.leads === 1 ? '' : 's') + ' over ' + M.daysWorked + ' days worked' + (M.tl ? ' by ' + M.scopeSize + ' reps' : '') + ')';
   }
-  // Tardiness and absences run the other way: fewer is better, and grade 5 means none at all.
-  const PAF_TARDY_ROWS  = [[5,'0 tardiness'],[4,'1 to 3 per month'],[3,'4 per month'],[2,'5 per month'],[1,'6 or more per month']];
-  const PAF_ABSENT_ROWS = [[5,'0 absences'],[4,'1 per month'],[3,'2 per month'],[2,'3 per month'],[1,'4 or more per month']];
+  // Tardiness and absences run the other way: fewer is better. The monthly average is graded at two
+  // decimals, so 3.96 late days a month is still inside grade 4. Same bands in both versions.
+  const PAF_TARDY_ROWS  = [[5,'0 to 0.99'],[4,'1.00 to 3.99'],[3,'4.00 to 4.99'],[2,'5.00 to 5.99'],[1,'6.00 or more']];
+  const PAF_ABSENT_ROWS = [[5,'0 to 0.99'],[4,'1.00 to 1.99'],[3,'2.00 to 2.99'],[2,'3.00 to 3.99'],[1,'4.00 or more']];
+  const PAF_TARDY_PASS = 'pass line below 5 per month', PAF_ABSENT_PASS = 'pass line below 3 per month';
+  function pafMonthly(n, d){ return d ? pafRound(n / d, 2) : null; }
   function pafHiGrade(v, rows){ if (v == null) return null; for (let i=0;i<rows.length;i++){ if (v >= rows[i][0]) return 5-i; } return 1; }
-  function pafTardyGrade(avg){ if (avg == null) return null; if (avg === 0) return 5; if (avg <= 3) return 4; if (avg <= 4) return 3; if (avg <= 5) return 2; return 1; }
-  function pafAbsentGrade(avg){ if (avg == null) return null; if (avg === 0) return 5; if (avg <= 1) return 4; if (avg <= 2) return 3; if (avg <= 3) return 2; return 1; }
+  function pafTardyGrade(avg){ if (avg == null) return null; if (avg < 1) return 5; if (avg < 4) return 4; if (avg < 5) return 3; if (avg < 6) return 2; return 1; }
+  function pafAbsentGrade(avg){ if (avg == null) return null; if (avg < 1) return 5; if (avg < 2) return 4; if (avg < 3) return 3; if (avg < 4) return 2; return 1; }
 
   const PAF_GROUPS = [
     { key:'quality',      label:'Quality of Work', items:['showup'] },
@@ -3505,8 +3508,8 @@
     const dcsPerMonth = pafAvg(dcs, monthCount);
     const att = pafAttendance(memberId, R.from, R.end);
     const lead = pafLeadRate([memberId], R.from, R.end), prod = pafIsNew() ? lead.rate : dcsPerMonth;
-    const tardyAvg = att ? pafAvg(att.late, monthCount) : null;
-    const absAvg   = att ? pafAvg(att.absencesTotal, monthCount) : null;
+    const tardyAvg = att ? pafMonthly(att.late, monthCount) : null;
+    const absAvg   = att ? pafMonthly(att.absencesTotal, monthCount) : null;
     const logs = _coachLogs.filter(function(l){
       return (l.rep||'').trim().toLowerCase() === found.m.display.trim().toLowerCase()
           && (l.date||'').slice(0,10) >= R.from && (l.date||'').slice(0,10) <= R.end;
@@ -3638,8 +3641,8 @@
     // attendance factors stay unrated rather than being scored as though they were perfect.
     const ownId = resolveAgent(L.name);
     const att = ownId ? pafAttendance(ownId, R.from, R.end) : null;
-    const tardyAvg = att ? pafAvg(att.late, monthCount) : null;
-    const absAvg   = att ? pafAvg(att.absencesTotal, monthCount) : null;
+    const tardyAvg = att ? pafMonthly(att.late, monthCount) : null;
+    const absAvg   = att ? pafMonthly(att.absencesTotal, monthCount) : null;
 
     return {
       tl: true, id: L.name, name: L.name, role: L.role, team: scopeTeams.map(function(t){ return t.name; }).join(' + '),
@@ -3758,8 +3761,8 @@
     if (key === 'cadence')      return 'Coaching delivered ' + (M.cadence == null ? 'not measurable' : M.cadence.toFixed(1) + ' sessions a month per rep they lead (' + M.sessions + ' run, ' + M.ownSessions + ' with their own pod)') + ', goal 2';
     if (key === 'showup')       return 'Show-up rate ' + (M.suPct == null ? 'not measurable' : M.suPct + '% (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs)') + ', ' + pafV().suTxt;
     if (key === 'productivity') return 'Productivity: ' + pafProdTxt(M) + ', ' + pafV().prodTxt;
-    if (key === 'tardiness')    return 'Tardiness ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(1) + ' per month (' + M.att.late + ' late days, ' + M.att.lateMin + ' minutes in total, after a 5-minute grace period)') + ', pass line 4 per month';
-    if (key === 'absences')     return 'Absences ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(1) + ' per month (' + M.att.absencesTotal + (M.att.ncns ? ' including ' + M.att.ncns + ' NCNS' : '') + ')') + ', pass line 2 per month';
+    if (key === 'tardiness')    return 'Tardiness ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(2) + ' per month (' + M.att.late + ' late days, ' + M.att.lateMin + ' minutes in total, after a 5-minute grace period)') + ', ' + PAF_TARDY_PASS;
+    if (key === 'absences')     return 'Absences ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(2) + ' per month (' + M.att.absencesTotal + (M.att.ncns ? ' including ' + M.att.ncns + ' NCNS' : '') + ')') + ', ' + PAF_ABSENT_PASS;
     return '';
   }
   async function pafRewriteOne(key){
@@ -3843,7 +3846,7 @@
     const lo = function(r){ return r[0]; };
     return '<details style="background:#fff;border:1px solid ' + BORDER + ';border-radius:12px;padding:11px 14px;margin-bottom:14px">'
       + '<summary style="font-size:11px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;color:' + NAVY + ';cursor:pointer">Grading standard &middot; SD Operations Group</summary>'
-      + '<div style="font-size:11px;color:' + SLATE + ';margin-top:8px;line-height:1.6">The published scoring standard. It is shown here rather than made editable, so two raters cannot end up on different scales. ' + (pafIsNew() ? '<b style="color:' + NAVY + '">New targets</b>: show-up and productivity use the SDR Performance Targets and Ratings, with Meeting Expectations as grade 3. Tardiness and absences keep the current bands. ' : '<b style="color:' + NAVY + '">The goal and the pass line are different numbers</b>: 80% show-up is the goal, while grade 3 begins at 65%. ') + '<b style="color:' + NAVY + '">One departure from the published standard:</b> it grades Quality of Work as the mean of show-up and QC, and QC is excluded here, so Quality of Work is the show-up grade alone. ' + esc(pafFloorImpact()) + '</div>'
+      + '<div style="font-size:11px;color:' + SLATE + ';margin-top:8px;line-height:1.6">The published scoring standard. It is shown here rather than made editable, so two raters cannot end up on different scales. ' + (pafIsNew() ? '<b style="color:' + NAVY + '">New targets</b>: show-up and productivity use the SDR Performance Targets and Ratings, with Meeting Expectations as grade 3. Tardiness and absences use the same bands in both versions. ' : '<b style="color:' + NAVY + '">The goal and the pass line are different numbers</b>: 80% show-up is the goal, while grade 3 begins at 65%. ') + '<b style="color:' + NAVY + '">One departure from the published standard:</b> it grades Quality of Work as the mean of show-up and QC, and QC is excluded here, so Quality of Work is the show-up grade alone. ' + esc(pafFloorImpact()) + '</div>'
       + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">'
       + tbl('Show-up rate', PAF_STD.showup.rows, hi)
       + tbl(pafV().prodTitle, PAF_STD.dcs.rows, hi)
@@ -3886,8 +3889,8 @@
     }
     if (M.att){
       if (M.att.ncns) out.push(M.att.ncns + ' no-call-no-show day' + (M.att.ncns === 1 ? '' : 's') + ' on record.');
-      if (M.tardyAvg > 4) out.push('Averaging ' + M.tardyAvg.toFixed(1) + ' late days a month, past the pass line of 4.');
-      if (M.absAvg > 2) out.push('Averaging ' + M.absAvg.toFixed(1) + ' absences a month, past the pass line of 2.');
+      if (M.tardyAvg >= 5) out.push('Averaging ' + M.tardyAvg.toFixed(2) + ' late days a month, past the pass line (below 5).');
+      if (M.absAvg >= 3) out.push('Averaging ' + M.absAvg.toFixed(2) + ' absences a month, past the pass line (below 3).');
       if (M.att.suspended) out.push(M.att.suspended + ' suspension day(s) recorded in the period.');
     }
     const E = M.logs ? pafEv(M) : null;
@@ -4081,8 +4084,8 @@
       showup:       (M.suPct == null ? 'No resolved DCs in this period'
                       : M.suPct + '% show-up (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs), ' + pafV().suTxt + flag(M.suPct, PAF_STD.showup)) + monthsTxt,
       productivity: pafProdTxt(M) + ', ' + pafV().prodTxt + flag(M.prod, PAF_STD.dcs),
-      tardiness:    att ? M.tardyAvg.toFixed(1) + ' late per month (' + att.late + ' over ' + pafMonthsTxt(M) + ', ' + att.lateMin.toLocaleString('en-US') + ' min in total, after a 5-minute grace period), pass line 4 per month' + (M.tardyAvg <= 4 ? ' ' + MET : ' ' + MISS) : (_pafAttRows || _pafAttFailed ? 'No attendance records' : 'Attendance not loaded'),
-      absences:     att ? M.absAvg.toFixed(1) + ' absences per month (' + att.absencesTotal + (att.ncns ? ' incl. ' + att.ncns + ' NCNS' : '') + '), pass line 2 per month' + (M.absAvg <= 2 ? ' ' + MET : ' ' + MISS) : (_pafAttRows || _pafAttFailed ? 'No attendance records' : 'Attendance not loaded')
+      tardiness:    att ? M.tardyAvg.toFixed(2) + ' late per month (' + att.late + ' over ' + pafMonthsTxt(M) + ', ' + att.lateMin.toLocaleString('en-US') + ' min in total, after a 5-minute grace period), ' + PAF_TARDY_PASS + (M.tardyAvg < 5 ? ' ' + MET : ' ' + MISS) : (_pafAttRows || _pafAttFailed ? 'No attendance records' : 'Attendance not loaded'),
+      absences:     att ? M.absAvg.toFixed(2) + ' absences per month (' + att.absencesTotal + (att.ncns ? ' incl. ' + att.ncns + ' NCNS' : '') + '), ' + PAF_ABSENT_PASS + (M.absAvg < 3 ? ' ' + MET : ' ' + MISS) : (_pafAttRows || _pafAttFailed ? 'No attendance records' : 'Attendance not loaded')
     };
     const bandLine = function(std){
       return std.rows.map(function(r, i){ return '<b>' + (5-i) + '</b> ' + r[1]; }).join(' &middot; ');
@@ -4493,14 +4496,14 @@
       stdLines.push('  Team productivity: ' + pafV().prodTxt + ' per rep. Actual ' + verdict(M.prod, pl(PAF_STD.dcs), pafIsNew() ? ' leads a day per rep' : ' DCs per rep per month'));
       stdLines.push('  Coaching coverage: goal every rep coached at least once in the period. Actual ' + (M.coveragePct == null ? 'not measurable' : M.coveragePct + '% (' + M.coachedCount + ' of ' + M.scopeSize + ' reps)'));
       stdLines.push('  Coaching delivered: goal 2 sessions a month for every rep they lead. Actual ' + (M.cadence == null ? 'not measurable' : M.cadence.toFixed(1) + ' a month, ' + (M.cadence >= 2 ? 'PASSES' : 'BELOW THE GOAL')));
-      stdLines.push('  Their own tardiness: pass line 4 a month. Actual ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(1) + ' a month, ' + (M.tardyAvg <= 4 ? 'PASSES' : 'BELOW THE PASS LINE')));
-      stdLines.push('  Their own absences: pass line 2 a month. Actual ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(1) + ' a month, ' + (M.absAvg <= 2 ? 'PASSES' : 'BELOW THE PASS LINE')));
+      stdLines.push('  Their own tardiness: pass line below 5 a month. Actual ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(2) + ' a month, ' + (M.tardyAvg < 5 ? 'PASSES' : 'BELOW THE PASS LINE')));
+      stdLines.push('  Their own absences: pass line below 3 a month. Actual ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(2) + ' a month, ' + (M.absAvg < 3 ? 'PASSES' : 'BELOW THE PASS LINE')));
       stdLines.push('  NOTE: team show-up and team productivity are the results of a whole team, not of one person dialling. Credit and criticism both belong to how the leader ran the team, not to their personal output.');
     } else {
       stdLines.push('  Show-up: ' + pafV().suTxt + '. Actual ' + (M.suPct == null ? 'no resolved DCs' : verdict(M.suPct, pl(PAF_STD.showup), '%')));
       stdLines.push('  Productivity: ' + pafV().prodTxt + '. Actual ' + verdict(M.prod, pl(PAF_STD.dcs), pafIsNew() ? ' leads a day' : ' DCs a month'));
-      stdLines.push('  Tardiness: pass line 4 a month. Actual ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(1) + ' a month, ' + (M.tardyAvg <= 4 ? 'PASSES' : 'BELOW THE PASS LINE')));
-      stdLines.push('  Absences: pass line 2 a month. Actual ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(1) + ' a month, ' + (M.absAvg <= 2 ? 'PASSES' : 'BELOW THE PASS LINE')));
+      stdLines.push('  Tardiness: pass line below 5 a month. Actual ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(2) + ' a month, ' + (M.tardyAvg < 5 ? 'PASSES' : 'BELOW THE PASS LINE')));
+      stdLines.push('  Absences: pass line below 3 a month. Actual ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(2) + ' a month, ' + (M.absAvg < 3 ? 'PASSES' : 'BELOW THE PASS LINE')));
     }
     if (!pafIsNew()) stdLines.push('  NOTE: the goal and the pass line are different numbers. Missing the goal is not the same as failing, and the write-up must not treat them as the same thing.');
     const standards = stdLines.join(BR);
