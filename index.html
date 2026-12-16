@@ -1517,9 +1517,9 @@
                    onblur="setTimeout(pafSearchHide,150)" style="width:100%">
             <div id="pafSearchBox" style="position:absolute;left:0;right:0;top:100%;background:#fff;border:1px solid var(--border);border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.12);z-index:40;max-height:280px;overflow:auto;display:none"></div>
           </div>
-          <select id="pafFrom" class="week-select" onchange="renderPaf()"></select>
+          <input type="date" id="pafFrom" class="week-select" title="Period start" onchange="pafDateChange(this)">
           <span style="font-size:11px;color:var(--slate)">to</span>
-          <select id="pafTo" class="week-select" onchange="renderPaf()"></select>
+          <input type="date" id="pafTo" class="week-select" title="Period end" onchange="pafDateChange(this)">
           <button class="cl-chip" id="pafAiBtn" onclick="pafDraft()">Draft with AI &#10024;</button>
           <button class="cl-chip" id="pafPrintBtn" onclick="pafPrint()">Print / PDF</button>
         </div>
@@ -3283,15 +3283,56 @@
     }
     return out;
   }
+  // The appraisal period runs between two exact dates. Nothing after today has happened yet, so
+  // figures stop at today even when the chosen end date is later (the form still prints the
+  // chosen date). A month the period only partly covers counts as that share of a month, so
+  // "per month" averages are not diluted by days outside the period.
+  function pafRange(from, to){
+    const today = localIso(new Date());
+    return { from:from, to:to, end: to > today ? today : to };
+  }
+  function pafClip(ym, R){
+    const q = ym.split('-').map(Number), days = new Date(q[0], q[1], 0).getDate();
+    const first = ym + '-01', last = ym + '-' + String(days).padStart(2,'0');
+    const a = R.from > first ? R.from : first, b = R.end < last ? R.end : last;
+    const n = b < a ? 0 : Number(b.slice(8)) - Number(a.slice(8)) + 1;
+    return { from:a, end:b, share: n / days, partial: n < days };
+  }
+  function pafAgg(ym, R){
+    const c = pafClip(ym, R), mo = aggregateMonth(ym, true);
+    if (!c.partial) return mo;
+    const dates = mo.dates.filter(function(d){ return d >= c.from && d <= c.end; }), counts = {};
+    dates.forEach(function(d){
+      Object.entries(aggregateForDate(d)).forEach(function(e){ counts[e[0]] = (counts[e[0]] || 0) + e[1]; });
+    });
+    return { dates:dates, counts:counts };
+  }
+  function pafMonthTotal(months, R){ return months.reduce(function(t, ym){ return t + pafClip(ym, R).share; }, 0); }
+  // Averages are graded at the one decimal they are shown at, so a form can never print 4.0
+  // against a pass line of 4 and call it a miss. Anything above zero stays above zero.
+  function pafAvg(n, d){ if (!d) return null; return n ? Math.max(0.1, Math.round(n / d * 10) / 10) : 0; }
+  function pafMonthsTxt(M){
+    const v = Math.round(M.monthCount * 10) / 10;
+    return (v < 0.1 ? 'under 0.1' : v) + ' month' + (v === 1 ? '' : 's');
+  }
+  function pafDay(iso, o){ return new Date(iso + 'T00:00:00').toLocaleDateString('en-US', o || { month:'long', day:'numeric', year:'numeric' }); }
+  function pafMonthLabel(ym, R){
+    const c = pafClip(ym, R), base = pafDay(ym + '-01', { month:'long', year:'numeric' });
+    if (!c.partial) return base;
+    const a = pafDay(c.from, { month:'short', day:'numeric' }), b = pafDay(c.end, { month:'short', day:'numeric' });
+    return base + (a === b ? ' (' + a + ' only)' : ' (' + a + ' to ' + b + ')');
+  }
+  // Typing a year into a date box passes through years like 0002. Wait for a real one, or each
+  // keystroke would redraw the form.
+  function pafDateChange(el){ if (el && el.value >= '2020-01-01') renderPaf(); }
   // Own attendance counter: the shared one ignores NCNS and Suspended entirely, which is
   // tolerable for a dashboard tile and not tolerable on an appraisal. NCNS is counted as an
   // unexcused absence; approved leave is reported but never counted against the rep.
-  function pafAttendance(memberId, months){
-    const set = {}; months.forEach(function(m){ set[m] = 1; });
+  function pafAttendance(memberId, from, end){
     const c = { present:0, late:0, absent:0, ncns:0, undertime:0, leave:0, suspended:0, off:0, other:0, scheduled:0 };
     for (let i = 0; i < rawAttRows.length; i++){
       const row = rawAttRows[i];
-      const d = normalizeDate(row.rawDate); if (!d || !set[d.slice(0,7)]) continue;
+      const d = normalizeDate(row.rawDate); if (!d || d < from || d > end) continue;
       if (resolveAgent(row.name) !== memberId) continue;
       const s = (row.status || '').toLowerCase().trim();
       if (s === 'present'){ c.present++; c.scheduled++; }
@@ -3310,13 +3351,15 @@
     return c;
   }
 
-  function pafCompute(memberId, fromYm, toYm){
+  function pafCompute(memberId, from, to){
     const found = scFindMember(memberId); if (!found) return null;
-    const months = pafMonths(fromYm, toYm); if (!months.length) return null;
+    const R = pafRange(from, to); if (R.from > R.end) return null;
+    const months = pafMonths(R.from.slice(0,7), R.end.slice(0,7)); if (!months.length) return null;
+    const monthCount = pafMonthTotal(months, R);
     let dcs = 0, dates = [];
     const suByMonth = [];
     months.forEach(function(ym){
-      const mo = aggregateMonth(ym, true);
+      const mo = pafAgg(ym, R);
       dcs += (mo.counts[memberId] || 0);
       dates = dates.concat(mo.dates);
       const s = aggregateShowupForDates(mo.dates)[memberId] || { yes:0, happened:0 };
@@ -3324,21 +3367,21 @@
     });
     const su = aggregateShowupForDates(dates)[memberId] || { yes:0, happened:0 };
     const suPct = su.happened ? Math.round(su.yes / su.happened * 100) : null;
-    const target = MONTHLY_TARGET * months.length;
+    const target = Math.round(MONTHLY_TARGET * monthCount);
     const prodPct = target ? Math.round(dcs / target * 100) : 0;
     // Productivity is graded on discovery calls booked PER MONTH, which is how the standard
     // states it, not as a percentage of a period total.
-    const dcsPerMonth = dcs / months.length;
-    const att = _attLoaded ? pafAttendance(memberId, months) : null;
-    const tardyAvg = att ? att.late / months.length : null;
-    const absAvg   = att ? att.absencesTotal / months.length : null;
+    const dcsPerMonth = pafAvg(dcs, monthCount);
+    const att = _attLoaded ? pafAttendance(memberId, R.from, R.end) : null;
+    const tardyAvg = att ? pafAvg(att.late, monthCount) : null;
+    const absAvg   = att ? pafAvg(att.absencesTotal, monthCount) : null;
     const logs = _coachLogs.filter(function(l){
       return (l.rep||'').trim().toLowerCase() === found.m.display.trim().toLowerCase()
-          && months.indexOf((l.date||'').slice(0,7)) >= 0;
+          && (l.date||'').slice(0,10) >= R.from && (l.date||'').slice(0,10) <= R.end;
     }).sort(function(a,b){ return (b.date||'').localeCompare(a.date||''); });
     return {
       id: memberId, name: found.m.display, team: found.team.name, teamId: found.team.id,
-      months: months, monthCount: months.length,
+      from: R.from, to: R.to, end: R.end, months: months, monthCount: monthCount,
       dcs: dcs, target: target, prodPct: prodPct,
       suYes: su.yes, suHappened: su.happened, suPct: suPct,
       att: att, tardyAvg: tardyAvg, absAvg: absAvg, dcsPerMonth: dcsPerMonth,
@@ -3412,10 +3455,12 @@
   ];
 
   // Everything a leader is measured on, over the chosen months.
-  function pafComputeTl(leaderName, fromYm, toYm){
+  function pafComputeTl(leaderName, from, to){
     const L = LEADERS.find(function(x){ return x.name === leaderName; });
     if (!L) return null;
-    const months = pafMonths(fromYm, toYm); if (!months.length) return null;
+    const R = pafRange(from, to); if (R.from > R.end) return null;
+    const months = pafMonths(R.from.slice(0,7), R.end.slice(0,7)); if (!months.length) return null;
+    const monthCount = pafMonthTotal(months, R);
 
     const scopeTeams = L.scope === 'floor' ? TEAMS.filter(function(t){ return t.id !== 'poc'; })
                                            : TEAMS.filter(function(t){ return L.scope.indexOf(t.id) >= 0; });
@@ -3425,7 +3470,7 @@
 
     let dcs = 0, dates = [];
     months.forEach(function(ym){
-      const mo = aggregateMonth(ym, true);
+      const mo = pafAgg(ym, R);
       scopeIds.forEach(function(id){ dcs += (mo.counts[id] || 0); });
       dates = dates.concat(mo.dates);
     });
@@ -3436,17 +3481,17 @@
       suYes += s.yes; suHappened += s.happened;
     });
     const suPct = suHappened ? Math.round(suYes / suHappened * 100) : null;
-    const dcsPerRepMonth = (scope.length && months.length) ? dcs / scope.length / months.length : 0;
+    const dcsPerRepMonth = scope.length ? pafAvg(dcs, scope.length * monthCount) : 0;
 
     // All the coaching they ran, whoever the rep belonged to. Leaders here coach across pods as a
     // matter of course — in Aug-Sep every one of them logged sessions with somebody else's team —
     // and an hour spent developing another leader's rep is still an hour of leading done. Counting
     // only their own roster threw away more than half of what the log holds and handed every
     // leader on the floor the same grade, which is the one thing a rating must never do.
-    const inMonths = function(d){ return months.indexOf(String(d || '').slice(0,7)) >= 0; };
+    const inPeriod = function(d){ return d >= R.from && d <= R.end; };
     const scopeNames = new Set(scope.map(function(m){ return m.display.trim().toLowerCase(); }));
     const logs = _coachLogs.filter(function(l){
-      return liCanon(l.coach) === L.name && inMonths((l.date||'').slice(0,10));
+      return liCanon(l.coach) === L.name && inPeriod((l.date||'').slice(0,10));
     }).sort(function(a,b){ return (b.date||'').localeCompare(a.date||''); });
     // Coverage is the other half of the question, and that one does have to be their own people:
     // a leader whose sessions all land on other pods while their own goes untouched is not
@@ -3454,18 +3499,18 @@
     const ownLogs = logs.filter(function(l){ return scopeNames.has((l.rep||'').trim().toLowerCase()); });
     const coached = new Set(ownLogs.map(function(l){ return (l.rep||'').trim().toLowerCase(); }));
     const coveragePct = scope.length ? Math.round(coached.size / scope.length * 100) : null;
-    const cadence = (scope.length && months.length) ? logs.length / scope.length / months.length : null;
+    const cadence = scope.length ? logs.length / scope.length / monthCount : null;
 
     // Their own attendance, where the roster knows them. Jonathan is not on it, so his
     // attendance factors stay unrated rather than being scored as though they were perfect.
     const ownId = resolveAgent(L.name);
-    const att = (ownId && _attLoaded) ? pafAttendance(ownId, months) : null;
-    const tardyAvg = att ? att.late / months.length : null;
-    const absAvg   = att ? att.absencesTotal / months.length : null;
+    const att = (ownId && _attLoaded) ? pafAttendance(ownId, R.from, R.end) : null;
+    const tardyAvg = att ? pafAvg(att.late, monthCount) : null;
+    const absAvg   = att ? pafAvg(att.absencesTotal, monthCount) : null;
 
     return {
       tl: true, id: L.name, name: L.name, role: L.role, team: scopeTeams.map(function(t){ return t.name; }).join(' + '),
-      months: months, monthCount: months.length,
+      from: R.from, to: R.to, end: R.end, months: months, monthCount: monthCount,
       scopeSize: scope.length, scopeIds: scopeIds, ownId: ownId, dcs: dcs, dcsPerRepMonth: dcsPerRepMonth,
       suYes: suYes, suHappened: suHappened, suPct: suPct,
       sessions: logs.length, ownSessions: ownLogs.length, coachedCount: coached.size, coveragePct: coveragePct, cadence: cadence,
@@ -3501,10 +3546,7 @@
   }
 
   function pafPeriodLabel(M){
-    const f = M.months[0].split('-').map(Number), t = M.months[M.months.length-1].split('-').map(Number);
-    const fl = new Date(f[0],f[1]-1,1).toLocaleDateString('en-US',{month:'long',year:'numeric'});
-    const tl = new Date(t[0],t[1]-1,1).toLocaleDateString('en-US',{month:'long',year:'numeric'});
-    return fl === tl ? fl : fl + ' to ' + tl;
+    return M.from === M.to ? pafDay(M.from) : pafDay(M.from) + ' to ' + pafDay(M.to);
   }
   // A rating counts only when it is actually set. Nothing defaults to 3 any more: an unrated
   // factor leaves the score incomplete rather than quietly scoring as "meets expectations",
@@ -3557,11 +3599,11 @@
   function pafItemContext(key){
     const S = _pafState, M = S.M;
     if (key === 'teamshowup')    return 'Team show-up ' + (M.suPct == null ? 'not measurable' : M.suPct + '% (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs across ' + M.scopeSize + ' reps)') + ', goal ' + PAF_GOALS.showup + '%, pass line ' + PAF_STD.showup.rows[2][0] + '%';
-    if (key === 'teamdcs')      return 'Team productivity ' + M.dcsPerRepMonth.toFixed(1) + ' booked DCs per rep per month (' + M.dcs + ' across ' + M.scopeSize + ' reps over ' + M.monthCount + ' month' + (M.monthCount===1?'':'s') + '), goal ' + PAF_GOALS.dcs + ', pass line ' + PAF_STD.dcs.rows[2][0];
+    if (key === 'teamdcs')      return 'Team productivity ' + M.dcsPerRepMonth.toFixed(1) + ' booked DCs per rep per month (' + M.dcs + ' across ' + M.scopeSize + ' reps over ' + pafMonthsTxt(M) + '), goal ' + PAF_GOALS.dcs + ', pass line ' + PAF_STD.dcs.rows[2][0];
     if (key === 'coverage')     return 'Coaching coverage ' + (M.coveragePct == null ? 'not measurable' : M.coveragePct + '% of their own team (' + M.coachedCount + ' of ' + M.scopeSize + ' reps coached at least once)') + ', goal every rep';
     if (key === 'cadence')      return 'Coaching delivered ' + (M.cadence == null ? 'not measurable' : M.cadence.toFixed(1) + ' sessions a month per rep they lead (' + M.sessions + ' run, ' + M.ownSessions + ' with their own pod)') + ', goal 2';
     if (key === 'showup')       return 'Show-up rate ' + (M.suPct == null ? 'not measurable' : M.suPct + '% (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs)') + ', goal ' + PAF_GOALS.showup + '%, pass line ' + PAF_STD.showup.rows[2][0] + '%';
-    if (key === 'productivity') return 'Booked DCs ' + M.dcsPerMonth.toFixed(1) + ' per month (' + M.dcs + ' over ' + M.monthCount + ' months), goal ' + PAF_GOALS.dcs + ', pass line ' + PAF_STD.dcs.rows[2][0];
+    if (key === 'productivity') return 'Booked DCs ' + M.dcsPerMonth.toFixed(1) + ' per month (' + M.dcs + ' over ' + pafMonthsTxt(M) + '), goal ' + PAF_GOALS.dcs + ', pass line ' + PAF_STD.dcs.rows[2][0];
     if (key === 'tardiness')    return 'Tardiness ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(1) + ' per month (' + M.att.late + ' late days)') + ', pass line 4 per month';
     if (key === 'absences')     return 'Absences ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(1) + ' per month (' + M.att.absencesTotal + (M.att.ncns ? ' including ' + M.att.ncns + ' NCNS' : '') + ')') + ', pass line 2 per month';
     return '';
@@ -3818,16 +3860,10 @@
       const m = pool.find(function(x){ return x.id === _pafSelId; });
       if (m) inp.value = m.name;
     }
-    ['pafFrom','pafTo'].forEach(function(id){
-      const sel = $(id); if (!sel || sel.options.length) return;
-      const set = {}; rawRows.forEach(function(r){ const d = normalizeDate(r.rawDate); if (d && d <= localIso(new Date())) set[d.slice(0,7)] = 1; });
-      set[localIso(new Date()).slice(0,7)] = 1;
-      const months = Object.keys(set).sort().reverse().slice(0,18);
-      sel.innerHTML = months.map(function(m){
-        const q = m.split('-').map(Number);
-        return '<option value="' + m + '">' + new Date(q[0],q[1]-1,1).toLocaleDateString('en-US',{month:'long',year:'numeric'}) + '</option>';
-      }).join('');
-    });
+    // Opens on the current month to date. From there both ends are the rater's to set.
+    const today = localIso(new Date());
+    if ($('pafFrom') && !$('pafFrom').value) $('pafFrom').value = today.slice(0,8) + '01';
+    if ($('pafTo')   && !$('pafTo').value)   $('pafTo').value   = today;
   }
 
   function renderPaf(){
@@ -3837,7 +3873,8 @@
     pafBuildSelectors();
     const id = _pafSelId, from = $('pafFrom').value, to = $('pafTo').value;
     if (!id || !from || !to){ body.innerHTML = ''; return; }
-    if (from > to){ body.innerHTML = '<div style="background:#FFF4F4;border:1px solid #F3C2C2;border-radius:12px;padding:18px;color:#B3261E;font-size:13px">The period start is after the period end. Swap the two months.</div>'; return; }
+    if (from > to){ body.innerHTML = '<div style="background:#FFF4F4;border:1px solid #F3C2C2;border-radius:12px;padding:18px;color:#B3261E;font-size:13px">The period start is after the period end. Swap the two dates.</div>'; return; }
+    if (from > localIso(new Date())){ body.innerHTML = '<div style="background:#FFF4F4;border:1px solid #F3C2C2;border-radius:12px;padding:18px;color:#B3261E;font-size:13px">The period start is in the future, so there is nothing to appraise yet.</div>'; return; }
     const M = pafIsTl() ? pafComputeTl(id, from, to) : pafCompute(id, from, to); if (!M) return;
     const keep = (_pafState && _pafState.id === id && _pafState.from === from && _pafState.to === to) ? _pafState : null;
     _pafState = keep || {
@@ -3880,19 +3917,19 @@
                         + flag(M.suPct, PAF_STD.showup)),
       teamdcs:      (M.dcsPerRepMonth == null ? 'No bookings in this period'
                       : M.dcsPerRepMonth.toFixed(1) + ' booked DCs per rep per month (' + M.dcs + ' across '
-                        + M.scopeSize + ' reps over ' + M.monthCount + ' month' + (M.monthCount===1?'':'s') + '), goal '
+                        + M.scopeSize + ' reps over ' + pafMonthsTxt(M) + '), goal '
                         + PAF_GOALS.dcs + ', pass line ' + passOf(PAF_STD.dcs) + flag(M.dcsPerRepMonth, PAF_STD.dcs)),
       coverage:     (M.coveragePct == null ? 'No team on record'
                       : M.coveragePct + '% of their own team coached at least once (' + M.coachedCount + ' of '
                         + M.scopeSize + '), goal every rep' + flag(M.coveragePct, PAF_TL_STD.coverage)),
       cadence:      (M.cadence == null ? 'No sessions on record'
                       : M.cadence.toFixed(1) + ' sessions a month per rep they lead (' + M.sessions + ' run over '
-                        + M.monthCount + ' month' + (M.monthCount===1?'':'s') + ', ' + M.ownSessions
+                        + pafMonthsTxt(M) + ', ' + M.ownSessions
                         + ' with their own pod), goal 2' + flag(M.cadence, PAF_TL_STD.cadence)),
       showup:       (M.suPct == null ? 'No resolved DCs in this period'
                       : M.suPct + '% show-up (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs), goal ' + PAF_GOALS.showup + '%, pass line ' + passOf(PAF_STD.showup) + '%' + flag(M.suPct, PAF_STD.showup)) + monthsTxt,
-      productivity: (M.dcsPerMonth == null ? 'Not applicable' : M.dcsPerMonth.toFixed(1)) + ' booked DCs per month (' + M.dcs + ' over ' + M.monthCount + ' month' + (M.monthCount===1?'':'s') + '), goal ' + PAF_GOALS.dcs + ', pass line ' + passOf(PAF_STD.dcs) + flag(M.dcsPerMonth, PAF_STD.dcs),
-      tardiness:    att ? M.tardyAvg.toFixed(1) + ' late per month (' + att.late + ' over ' + M.monthCount + ' month' + (M.monthCount===1?'':'s') + '), pass line 4 per month' + (M.tardyAvg <= 4 ? ' ' + MET : ' ' + MISS) : 'Attendance not loaded',
+      productivity: (M.dcsPerMonth == null ? 'Not applicable' : M.dcsPerMonth.toFixed(1)) + ' booked DCs per month (' + M.dcs + ' over ' + pafMonthsTxt(M) + '), goal ' + PAF_GOALS.dcs + ', pass line ' + passOf(PAF_STD.dcs) + flag(M.dcsPerMonth, PAF_STD.dcs),
+      tardiness:    att ? M.tardyAvg.toFixed(1) + ' late per month (' + att.late + ' over ' + pafMonthsTxt(M) + '), pass line 4 per month' + (M.tardyAvg <= 4 ? ' ' + MET : ' ' + MISS) : 'Attendance not loaded',
       absences:     att ? M.absAvg.toFixed(1) + ' absences per month (' + att.absencesTotal + (att.ncns ? ' incl. ' + att.ncns + ' NCNS' : '') + '), pass line 2 per month' + (M.absAvg <= 2 ? ' ' + MET : ' ' + MISS) : 'Attendance not loaded'
     };
     const bandLine = function(std){
@@ -3996,6 +4033,17 @@
         + '<div style="font-size:11px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;color:' + NAVY + ';margin-bottom:6px">' + t + '</div>'
         + '<textarea oninput="pafSetText(\'' + key + '\',this.value)" rows="3" placeholder="' + ph + '" style="width:100%;padding:7px 9px;border:1px solid ' + BORDER + ';border-radius:6px;font-size:12px;font-family:inherit;color:var(--ink);resize:vertical">' + esc(S.text[key] || '') + '</textarea></div>';
     };
+    // Attendance records do not reach back as far as bookings do. Averaging over months with no
+    // records in them would flatter the rep, so say so where the rater will see it.
+    let attFirst = '', attLast = '';
+    if (_attLoaded) rawAttRows.forEach(function(r){
+      const d = normalizeDate(r.rawDate); if (!d || !String(r.status || '').trim() || d > M.end) return;
+      if (!attFirst || d < attFirst) attFirst = d; if (d > attLast) attLast = d;
+    });
+    const attGap = !_attLoaded ? '' : !attFirst ? 'There are no attendance records on the dashboard for this period'
+      : ((new Date(attFirst) - new Date(M.from)) / 864e5 > 4 || (new Date(M.end) - new Date(attLast)) / 864e5 > 4)
+        ? 'Attendance records on the dashboard only cover ' + pafDay(attFirst) + ' to ' + pafDay(attLast) : '';
+    const attWarn = attGap ? '<div style="background:#FFF8EC;border:1px solid #E9A23B;border-radius:10px;padding:11px 13px;margin-bottom:14px;font-size:12px;color:#7A4B00;line-height:1.5"><b>' + attGap + '.</b> The tardiness and absence averages below still divide by the full period, so they read lower than they should. Check them against the SDR Attendance Tracker and set those two ratings by hand.</div>' : '';
     const extra = att ? ('Attendance overall ' + (att.rate == null ? 'n/a' : att.rate + '%') + ', on-time ' + (att.onTime == null ? 'n/a' : att.onTime + '%')
         + ' · ' + att.present + ' present, ' + att.late + ' late, ' + att.absent + ' absent, ' + att.ncns + ' NCNS, ' + att.undertime + ' undertime'
         + (att.leave ? ', ' + att.leave + ' on approved leave (not counted against the rep)' : '')
@@ -4011,10 +4059,12 @@
       + '<div><div style="font-size:9.5px;letter-spacing:.5px;text-transform:uppercase;color:' + SLATE + '">Rater</div><div style="font-size:13px;color:var(--ink)">' + esc(pafIsTl() ? 'To be signed' : (scTLName(M.teamId) || 'Team Leader')) + '</div></div>'
       + '<div><div style="font-size:9.5px;letter-spacing:.5px;text-transform:uppercase;color:' + SLATE + '">Coaching on file</div><div style="font-size:13px;color:var(--ink)">' + M.sessions + ' session' + (M.sessions===1?'':'s') + '</div></div>'
       + '</div>'
+      + attWarn
       + '<div id="pafSummary" style="margin-bottom:14px"></div>'
       + '<div style="font-size:11px;color:' + SLATE + ';background:#fff;border:1px solid ' + BORDER + ';border-radius:10px;padding:11px 13px;margin-bottom:14px;line-height:1.6">'
       + '<b style="color:' + NAVY + '">Section A is proposed from the data, Section B is yours.</b> Every rating stays editable. Nothing is weighted: a group is the mean of its metrics, each section is the mean of its rows, and the final score is the mean of the two sections against a 3.00 pass mark. '
       + esc(extra)
+      + ' ' + esc('Monthly averages divide by ' + pafMonthsTxt(M) + ': a month the period only partly covers counts as that share of a month.' + (M.to > M.end ? ' Figures run to ' + pafDay(M.end) + ', because the period end is still ahead.' : ''))
       + ' <b style="color:' + NAVY + '">Two limits worth knowing:</b> the attendance sheet records that someone was late but not by how many minutes, so the tardiness bands are applied on count alone and you should adjust the grade if duration matters. And NCNS is counted here as an unexcused absence, which the rest of the dashboard does not do.'
       + '</div>'
       + pafStandardRef()
@@ -4045,16 +4095,16 @@
   function pafEvidenceTl(M){
     const ids = M.scopeIds || [];
     const perMonth = M.months.map(function(ym){
-      const mo = aggregateMonth(ym, true);
+      const mo = pafAgg(ym, M), clip = pafClip(ym, M);
       let dcs = 0; ids.forEach(function(id){ dcs += (mo.counts[id] || 0); });
       const suAll = aggregateShowupForDates(mo.dates);
       let y = 0, h = 0;
       ids.forEach(function(id){ const q = suAll[id]; if (q){ y += q.yes; h += q.happened; } });
-      const a = (M.ownId && _attLoaded) ? pafAttendance(M.ownId, [ym]) : null;
+      const a = (M.ownId && _attLoaded) ? pafAttendance(M.ownId, clip.from, clip.end) : null;
       const ran = M.logs.filter(function(l){ return (l.date||'').slice(0,7) === ym; }).length;
-      const target = MONTHLY_TARGET * (M.scopeSize || 0);
+      const target = Math.round(MONTHLY_TARGET * clip.share * (M.scopeSize || 0));
       return { ym:ym, days: mo.dates.length,
-        label: new Date(ym + '-01T00:00:00').toLocaleDateString('en-US',{month:'long',year:'numeric'}),
+        share: clip.share, label: pafMonthLabel(ym, M),
         dcs:dcs, target:target, pct: target ? Math.round(dcs/target*100) : null, sessions:ran,
         suYes:y, suHappened:h, suPct: h ? Math.round(y/h*100) : null,
         late: a ? a.late : null, absent: a ? a.absencesTotal : null, ncns: a ? a.ncns : null,
@@ -4065,13 +4115,13 @@
     // something. A leader whose team sits at 55% show-up on a floor averaging 50% is doing
     // better than the raw figure suggests, and the form should be able to say so.
     let allDates = [];
-    M.months.forEach(function(ym){ allDates = allDates.concat(aggregateMonth(ym, true).dates); });
+    M.months.forEach(function(ym){ allDates = allDates.concat(pafAgg(ym, M).dates); });
     const suAll = aggregateShowupForDates(allDates);
     let floorYes = 0, floorHap = 0, floorDcs = 0, floorReps = 0;
     TEAMS.filter(function(t){ return t.id !== 'poc'; }).forEach(function(t){
       t.members.filter(function(m){ return !m.hidden; }).forEach(function(m){
         floorReps++;
-        M.months.forEach(function(ym){ floorDcs += (aggregateMonth(ym, true).counts[m.id] || 0); });
+        M.months.forEach(function(ym){ floorDcs += (pafAgg(ym, M).counts[m.id] || 0); });
         const q = suAll[m.id]; if (q){ floorYes += q.yes; floorHap += q.happened; }
       });
     });
@@ -4084,13 +4134,14 @@
     else if (M.coveragePct != null && M.coveragePct >= 75)
       wins.push('Coached ' + M.coachedCount + ' of their ' + M.scopeSize + ' reps (' + M.coveragePct + '%) in the period');
     if (M.sessions >= 20)
-      wins.push('Ran ' + M.sessions + ' coaching sessions over ' + M.monthCount + ' month' + (M.monthCount===1?'':'s')
+      wins.push('Ran ' + M.sessions + ' coaching sessions over ' + pafMonthsTxt(M)
         + (M.ownSessions < M.sessions ? ', ' + (M.sessions - M.ownSessions) + ' of them supporting other leaders’ reps' : ''));
     if (M.suPct != null && floorSuPct != null && M.suHappened >= 20 && M.suPct > floorSuPct + 2)
       wins.push('Team show-up of ' + M.suPct + '% is above the floor average of ' + floorSuPct + '% (' + M.suHappened + ' resolved DCs)');
     if (M.dcsPerRepMonth && floorDcRate && M.dcsPerRepMonth > floorDcRate * 1.05)
       wins.push('Team productivity of ' + M.dcsPerRepMonth.toFixed(1) + ' DCs per rep per month is above the floor average of ' + floorDcRate.toFixed(1));
     perMonth.forEach(function(m){
+      if (m.share < 0.5) return;   // a few days of a month is not a monthly achievement
       if (m.target && m.dcs >= m.target) wins.push('Team hit the combined booked-DC target in ' + m.label + ' (' + m.dcs + ' of ' + m.target + ')');
       if (m.scheduled && m.late === 0 && m.absent === 0)
         wins.push('Perfect own attendance in ' + m.label + ': no late days and no absences across ' + m.scheduled + ' scheduled days');
@@ -4124,13 +4175,13 @@
 
   function pafEvidence(M){
     const perMonth = M.months.map(function(ym){
-      const mo = aggregateMonth(ym, true);
-      const dcs = mo.counts[M.id] || 0;
+      const mo = pafAgg(ym, M), clip = pafClip(ym, M);
+      const dcs = mo.counts[M.id] || 0, target = Math.round(MONTHLY_TARGET * clip.share);
       const su  = aggregateShowupForDates(mo.dates)[M.id] || { yes:0, happened:0 };
-      const a   = _attLoaded ? pafAttendance(M.id, [ym]) : null;
+      const a   = _attLoaded ? pafAttendance(M.id, clip.from, clip.end) : null;
       return { ym:ym, days: mo.dates.length,
-        label: new Date(ym + '-01T00:00:00').toLocaleDateString('en-US',{month:'long',year:'numeric'}),
-        dcs:dcs, target:MONTHLY_TARGET, pct: Math.round(dcs/MONTHLY_TARGET*100),
+        share: clip.share, label: pafMonthLabel(ym, M),
+        dcs:dcs, target:target, pct: target ? Math.round(dcs/target*100) : null,
         suYes:su.yes, suHappened:su.happened, suPct: su.happened ? Math.round(su.yes/su.happened*100) : null,
         late: a ? a.late : null, absent: a ? a.absencesTotal : null, ncns: a ? a.ncns : null,
         scheduled: a ? a.scheduled : null, present: a ? a.present : null };
@@ -4139,10 +4190,10 @@
     const team = TEAMS.find(function(t){ return t.id === M.teamId; });
     const peers = team ? team.members.filter(function(m){ return !m.hidden; }) : [];
     let allDates = [];
-    M.months.forEach(function(ym){ allDates = allDates.concat(aggregateMonth(ym, true).dates); });
+    M.months.forEach(function(ym){ allDates = allDates.concat(pafAgg(ym, M).dates); });
     const suAll = aggregateShowupForDates(allDates);
     const scored = peers.map(function(m){
-      let d = 0; M.months.forEach(function(ym){ d += (aggregateMonth(ym, true).counts[m.id] || 0); });
+      let d = 0; M.months.forEach(function(ym){ d += (pafAgg(ym, M).counts[m.id] || 0); });
       const s = suAll[m.id] || { yes:0, happened:0 };
       return { id:m.id, dcs:d, suPct: s.happened ? Math.round(s.yes/s.happened*100) : null, happened:s.happened };
     });
@@ -4158,6 +4209,7 @@
     // Concrete, checkable wins. Empty is a valid and honest outcome.
     const wins = [];
     perMonth.forEach(function(m){
+      if (m.share < 0.5) return;   // a few days of a month is not a monthly achievement
       if (m.dcs >= m.target) wins.push('Hit the monthly booked-DC target in ' + m.label + ' (' + m.dcs + ' of ' + m.target + ')');
       else if (m.pct >= 75) wins.push('Reached ' + m.pct + '% of the booked-DC target in ' + m.label + ' (' + m.dcs + ' of ' + m.target + ')');
       if (m.scheduled && m.late === 0 && m.absent === 0) wins.push('Perfect attendance in ' + m.label + ': no late days and no absences across ' + m.scheduled + ' scheduled days');
@@ -4173,7 +4225,7 @@
       // than raw totals, and only when both months have enough elapsed days to mean anything.
       if (f.days >= 5 && l.days >= 5){
         const fr = f.dcs / f.days, lr = l.dcs / l.days;
-        if (lr > fr * 1.1) wins.push('Booked DCs per working day rose from ' + fr.toFixed(1) + ' in ' + f.label + ' to ' + lr.toFixed(1) + ' in ' + l.label + (l.days < 18 ? ' (' + l.label + ' still in progress)' : ''));
+        if (lr > fr * 1.1) wins.push('Booked DCs per working day rose from ' + fr.toFixed(1) + ' in ' + f.label + ' to ' + lr.toFixed(1) + ' in ' + l.label);
       }
       // A jump to 100% on a handful of resolved DCs is noise, not an achievement.
       if (f.suPct != null && l.suPct != null && f.suHappened >= 8 && l.suHappened >= 8 && l.suPct > f.suPct + 5)
@@ -4329,7 +4381,7 @@
       : 'You are helping a sales supervisor at Outsource Accelerator (offshore staffing) complete a Performance Appraisal Form for a BDR. "DC" = Discovery Call, a booked meeting between a lead and a client.\n\n';
 
     const prompt = roleLine
-      + 'EMPLOYEE: ' + M.name + (isTl ? ', ' + M.role + ' of ' + M.team : ', ' + M.team + ' team') + '. Period: ' + pafPeriodLabel(M) + ' (' + M.monthCount + ' month(s)).\n\n'
+      + 'EMPLOYEE: ' + M.name + (isTl ? ', ' + M.role + ' of ' + M.team : ', ' + M.team + ' team') + '. Period: ' + pafPeriodLabel(M) + ' (' + pafMonthsTxt(M) + ').\n\n'
       + 'PERIOD TOTALS\n' + totals + '\n'
       + 'MONTH BY MONTH\n' + months + '\n\n'
       + (isTl ? 'COACHING THIS LEADER DELIVERED THIS PERIOD (' : 'COACHING LOGGED THIS PERIOD (') + M.sessions + ' session(s), newest first)\n' + notes + '\n\n'
@@ -4391,7 +4443,7 @@
       });
       renderPaf();
       $('pafStatus').style.color = '#0A7A0A';
-      $('pafStatus').textContent = '✓ Drafted from ' + E.wins.length + ' verified achievement(s), ' + M.sessions + ' coaching note(s) and ' + M.monthCount + ' month(s) of figures, and proposed ' + applied + ' of the 4 competency ratings. Every rating stays editable, and a proposal is only ever as good as what was logged, so read it before printing.';
+      $('pafStatus').textContent = '✓ Drafted from ' + E.wins.length + ' verified achievement(s), ' + M.sessions + ' coaching note(s) and ' + pafMonthsTxt(M) + ' of figures, and proposed ' + applied + ' of the 4 competency ratings. Every rating stays editable, and a proposal is only ever as good as what was logged, so read it before printing.';
     } catch (err){
       $('pafStatus').style.color = '#C00';
       $('pafStatus').textContent = 'Could not draft: ' + err.message;
