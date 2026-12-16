@@ -3325,29 +3325,50 @@
   // Typing a year into a date box passes through years like 0002. Wait for a real one, or each
   // keystroke would redraw the form.
   function pafDateChange(el){ if (el && el.value >= '2020-01-01') renderPaf(); }
-  // Own attendance counter: the shared one ignores NCNS and Suspended entirely, which is
-  // tolerable for a dashboard tile and not tolerable on an appraisal. NCNS is counted as an
-  // unexcused absence; approved leave is reported but never counted against the rep.
+  // Attendance for the appraisal comes from the SDR Attendance Tracker (GreatDay logs, June 2026
+  // on), through the "Daily" tab of the SDR Attendance Feed sheet: date, name, status and minutes
+  // late, nothing else. The 5-minute grace period is applied in that tab, so "Late" here already
+  // means 6 minutes or more. NCNS is counted as an unexcused absence; approved leave is reported
+  // but never counted against the rep.
+  const PAF_ATT_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vT6fNo8SA8ycFSzxUxem1cds5cX_pffecGPIZsIGcAEDWelJub1Jx8SeoK12JvSWKTyJFmLTLuB2nG-/pub?gid=616202606&single=true&output=csv';
+  let _pafAttRows = null, _pafAttBusy = false, _pafAttFailed = false;
+  async function pafLoadAtt(){
+    if (_pafAttRows || _pafAttBusy || _pafAttFailed) return;
+    _pafAttBusy = true;
+    try {
+      const lines = splitCsvRows((await (await fetch(PAF_ATT_URL + '&t=' + Date.now())).text()).trim());
+      const h = splitLine(lines[0]).map(function(x){ return x.trim().toLowerCase(); });
+      if (h[0] !== 'date' || h[2] !== 'status') throw new Error('attendance feed not published');
+      const ids = {};
+      _pafAttRows = lines.slice(1).map(function(l){
+        const c = splitLine(l), n = (c[1]||'').trim();
+        if (!(n in ids)) ids[n] = resolveAgent(n.replace(/"/g,''));
+        return { d:(c[0]||'').trim(), id:ids[n], s:(c[2]||'').trim().toLowerCase(), min:parseInt(c[3],10) || 0 };
+      }).filter(function(r){ return r.d && r.id; });
+    } catch(e){ _pafAttRows = null; _pafAttFailed = true; }
+    _pafAttBusy = false;
+    if ($('pafSection').style.display !== 'none') renderPaf();
+  }
+  // Null when the person has no records in the period: no data must never grade as a perfect 5.
   function pafAttendance(memberId, from, end){
-    const c = { present:0, late:0, absent:0, ncns:0, undertime:0, leave:0, suspended:0, off:0, other:0, scheduled:0 };
-    for (let i = 0; i < rawAttRows.length; i++){
-      const row = rawAttRows[i];
-      const d = normalizeDate(row.rawDate); if (!d || d < from || d > end) continue;
-      if (resolveAgent(row.name) !== memberId) continue;
-      const s = (row.status || '').toLowerCase().trim();
-      if (s === 'present'){ c.present++; c.scheduled++; }
-      else if (s === 'late'){ c.late++; c.scheduled++; }
-      else if (s === 'undertime'){ c.undertime++; c.scheduled++; }
-      else if (s === 'absent'){ c.absent++; c.scheduled++; }
-      else if (s === 'ncns'){ c.ncns++; c.scheduled++; }
-      else if (s === 'on leave'){ c.leave++; }
-      else if (s === 'suspended'){ c.suspended++; }
-      else if (s === 'off' || s === 'rdot'){ c.off++; }
-      else if (s) c.other++;
-    }
+    if (!_pafAttRows) return null;
+    const c = { present:0, late:0, lateMin:0, absent:0, ncns:0, undertime:0, leave:0, suspended:0, off:0, other:0, scheduled:0, first:'' };
+    _pafAttRows.forEach(function(r){
+      if (r.id !== memberId || r.d < from || r.d > end) return;
+      if (!c.first || r.d < c.first) c.first = r.d;
+      if (r.s === 'on leave'){ c.leave++; return; }
+      if (r.s === 'present') c.present++;
+      else if (r.s === 'late'){ c.late++; c.lateMin += r.min; }
+      else if (r.s === 'undertime') c.undertime++;
+      else if (r.s === 'absent') c.absent++;
+      else if (r.s === 'ncns') c.ncns++;
+      else return;
+      c.scheduled++;
+    });
+    if (!c.first) return null;
     c.absencesTotal = c.absent + c.ncns;
     c.rate = c.scheduled ? Math.round((c.present + c.late + c.undertime) / c.scheduled * 100) : null;
-    c.onTime = c.scheduled ? Math.round(c.present / c.scheduled * 100) : null;
+    c.onTime = c.scheduled ? Math.round((c.present + c.undertime) / c.scheduled * 100) : null;
     return c;
   }
 
@@ -3372,7 +3393,7 @@
     // Productivity is graded on discovery calls booked PER MONTH, which is how the standard
     // states it, not as a percentage of a period total.
     const dcsPerMonth = pafAvg(dcs, monthCount);
-    const att = _attLoaded ? pafAttendance(memberId, R.from, R.end) : null;
+    const att = pafAttendance(memberId, R.from, R.end);
     const tardyAvg = att ? pafAvg(att.late, monthCount) : null;
     const absAvg   = att ? pafAvg(att.absencesTotal, monthCount) : null;
     const logs = _coachLogs.filter(function(l){
@@ -3504,7 +3525,7 @@
     // Their own attendance, where the roster knows them. Jonathan is not on it, so his
     // attendance factors stay unrated rather than being scored as though they were perfect.
     const ownId = resolveAgent(L.name);
-    const att = (ownId && _attLoaded) ? pafAttendance(ownId, R.from, R.end) : null;
+    const att = ownId ? pafAttendance(ownId, R.from, R.end) : null;
     const tardyAvg = att ? pafAvg(att.late, monthCount) : null;
     const absAvg   = att ? pafAvg(att.absencesTotal, monthCount) : null;
 
@@ -3604,7 +3625,7 @@
     if (key === 'cadence')      return 'Coaching delivered ' + (M.cadence == null ? 'not measurable' : M.cadence.toFixed(1) + ' sessions a month per rep they lead (' + M.sessions + ' run, ' + M.ownSessions + ' with their own pod)') + ', goal 2';
     if (key === 'showup')       return 'Show-up rate ' + (M.suPct == null ? 'not measurable' : M.suPct + '% (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs)') + ', goal ' + PAF_GOALS.showup + '%, pass line ' + PAF_STD.showup.rows[2][0] + '%';
     if (key === 'productivity') return 'Booked DCs ' + M.dcsPerMonth.toFixed(1) + ' per month (' + M.dcs + ' over ' + pafMonthsTxt(M) + '), goal ' + PAF_GOALS.dcs + ', pass line ' + PAF_STD.dcs.rows[2][0];
-    if (key === 'tardiness')    return 'Tardiness ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(1) + ' per month (' + M.att.late + ' late days)') + ', pass line 4 per month';
+    if (key === 'tardiness')    return 'Tardiness ' + (M.tardyAvg == null ? 'not available' : M.tardyAvg.toFixed(1) + ' per month (' + M.att.late + ' late days, ' + M.att.lateMin + ' minutes in total, after a 5-minute grace period)') + ', pass line 4 per month';
     if (key === 'absences')     return 'Absences ' + (M.absAvg == null ? 'not available' : M.absAvg.toFixed(1) + ' per month (' + M.att.absencesTotal + (M.att.ncns ? ' including ' + M.att.ncns + ' NCNS' : '') + ')') + ', pass line 2 per month';
     return '';
   }
@@ -3869,7 +3890,7 @@
   function renderPaf(){
     const body = $('pafBody'); if (!body) return;
     if (!_coachLogsLoaded) loadCoachingLogs(false).then(function(){ if ($('pafSection').style.display !== 'none') renderPaf(); });
-    if (!_attLoaded && !_attLoading) loadAttendanceData();
+    pafLoadAtt();
     pafBuildSelectors();
     const id = _pafSelId, from = $('pafFrom').value, to = $('pafTo').value;
     if (!id || !from || !to){ body.innerHTML = ''; return; }
@@ -3929,8 +3950,8 @@
       showup:       (M.suPct == null ? 'No resolved DCs in this period'
                       : M.suPct + '% show-up (' + M.suYes + ' of ' + M.suHappened + ' resolved DCs), goal ' + PAF_GOALS.showup + '%, pass line ' + passOf(PAF_STD.showup) + '%' + flag(M.suPct, PAF_STD.showup)) + monthsTxt,
       productivity: (M.dcsPerMonth == null ? 'Not applicable' : M.dcsPerMonth.toFixed(1)) + ' booked DCs per month (' + M.dcs + ' over ' + pafMonthsTxt(M) + '), goal ' + PAF_GOALS.dcs + ', pass line ' + passOf(PAF_STD.dcs) + flag(M.dcsPerMonth, PAF_STD.dcs),
-      tardiness:    att ? M.tardyAvg.toFixed(1) + ' late per month (' + att.late + ' over ' + pafMonthsTxt(M) + '), pass line 4 per month' + (M.tardyAvg <= 4 ? ' ' + MET : ' ' + MISS) : 'Attendance not loaded',
-      absences:     att ? M.absAvg.toFixed(1) + ' absences per month (' + att.absencesTotal + (att.ncns ? ' incl. ' + att.ncns + ' NCNS' : '') + '), pass line 2 per month' + (M.absAvg <= 2 ? ' ' + MET : ' ' + MISS) : 'Attendance not loaded'
+      tardiness:    att ? M.tardyAvg.toFixed(1) + ' late per month (' + att.late + ' over ' + pafMonthsTxt(M) + ', ' + att.lateMin.toLocaleString('en-US') + ' min in total, after a 5-minute grace period), pass line 4 per month' + (M.tardyAvg <= 4 ? ' ' + MET : ' ' + MISS) : (_pafAttRows || _pafAttFailed ? 'No attendance records' : 'Attendance not loaded'),
+      absences:     att ? M.absAvg.toFixed(1) + ' absences per month (' + att.absencesTotal + (att.ncns ? ' incl. ' + att.ncns + ' NCNS' : '') + '), pass line 2 per month' + (M.absAvg <= 2 ? ' ' + MET : ' ' + MISS) : (_pafAttRows || _pafAttFailed ? 'No attendance records' : 'Attendance not loaded')
     };
     const bandLine = function(std){
       return std.rows.map(function(r, i){ return '<b>' + (5-i) + '</b> ' + r[1]; }).join(' &middot; ');
@@ -4036,19 +4057,25 @@
     // Attendance records do not reach back as far as bookings do. Averaging over months with no
     // records in them would flatter the rep, so say so where the rater will see it.
     let attFirst = '', attLast = '';
-    if (_attLoaded) rawAttRows.forEach(function(r){
-      const d = normalizeDate(r.rawDate); if (!d || !String(r.status || '').trim() || d > M.end) return;
-      if (!attFirst || d < attFirst) attFirst = d; if (d > attLast) attLast = d;
+    (_pafAttRows || []).forEach(function(r){
+      if (r.d > M.end) return;
+      if (!attFirst || r.d < attFirst) attFirst = r.d; if (r.d > attLast) attLast = r.d;
     });
-    const attGap = !_attLoaded ? '' : !attFirst ? 'There are no attendance records on the dashboard for this period'
-      : ((new Date(attFirst) - new Date(M.from)) / 864e5 > 4 || (new Date(M.end) - new Date(attLast)) / 864e5 > 4)
-        ? 'Attendance records on the dashboard only cover ' + pafDay(attFirst) + ' to ' + pafDay(attLast) : '';
-    const attWarn = attGap ? '<div style="background:#FFF8EC;border:1px solid #E9A23B;border-radius:10px;padding:11px 13px;margin-bottom:14px;font-size:12px;color:#7A4B00;line-height:1.5"><b>' + attGap + '.</b> The tardiness and absence averages below still divide by the full period, so they read lower than they should. Check them against the SDR Attendance Tracker and set those two ratings by hand.</div>' : '';
+    const gapDays = function(a, z){ return (new Date(z) - new Date(a)) / 864e5; };
+    const attGap = _pafAttFailed ? 'The attendance records could not be loaded'
+      : !_pafAttRows ? ''
+      : !att ? 'There are no attendance records for ' + esc(M.name) + ' in this period'
+      : (gapDays(M.from, attFirst) > 4 || gapDays(attLast, M.end) > 4)
+        ? 'The attendance records only cover ' + pafDay(attFirst) + ' to ' + pafDay(attLast)
+      : gapDays(M.from, att.first) > 7 ? 'The first attendance record for ' + esc(M.name) + ' in this period is ' + pafDay(att.first) : '';
+    const attWarn = attGap ? '<div style="background:#FFF8EC;border:1px solid #E9A23B;border-radius:10px;padding:11px 13px;margin-bottom:14px;font-size:12px;color:#7A4B00;line-height:1.5"><b>' + attGap + '.</b> '
+      + (att ? 'The tardiness and absence averages below divide by the full period, so they read lower than they should. Move the start or end date to match, or set those two ratings by hand.'
+             : 'Tardiness and Absences are left unrated. Check the SDR Attendance Tracker or GreatDay and set those two ratings by hand.') + '</div>' : '';
     const extra = att ? ('Attendance overall ' + (att.rate == null ? 'n/a' : att.rate + '%') + ', on-time ' + (att.onTime == null ? 'n/a' : att.onTime + '%')
-        + ' · ' + att.present + ' present, ' + att.late + ' late, ' + att.absent + ' absent, ' + att.ncns + ' NCNS, ' + att.undertime + ' undertime'
+        + ' · ' + att.present + ' present, ' + att.late + ' late (' + att.lateMin + ' minutes in total, 5-minute grace applied), ' + att.absent + ' absent, ' + att.ncns + ' NCNS, ' + att.undertime + ' undertime'
         + (att.leave ? ', ' + att.leave + ' on approved leave (not counted against the rep)' : '')
         + (att.suspended ? ', ' + att.suspended + ' suspended' : '')
-        + ' across ' + att.scheduled + ' scheduled days.') : 'Attendance data still loading.';
+        + ' across ' + att.scheduled + ' scheduled days.') : (_pafAttRows || _pafAttFailed ? 'No attendance records for this period.' : 'Attendance data still loading.');
 
     body.innerHTML =
       '<div style="background:#fff;border:1px solid ' + BORDER + ';border-radius:12px;padding:14px 16px;margin-bottom:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px">'
@@ -4065,7 +4092,7 @@
       + '<b style="color:' + NAVY + '">Section A is proposed from the data, Section B is yours.</b> Every rating stays editable. Nothing is weighted: a group is the mean of its metrics, each section is the mean of its rows, and the final score is the mean of the two sections against a 3.00 pass mark. '
       + esc(extra)
       + ' ' + esc('Monthly averages divide by ' + pafMonthsTxt(M) + ': a month the period only partly covers counts as that share of a month.' + (M.to > M.end ? ' Figures run to ' + pafDay(M.end) + ', because the period end is still ahead.' : ''))
-      + ' <b style="color:' + NAVY + '">Two limits worth knowing:</b> the attendance sheet records that someone was late but not by how many minutes, so the tardiness bands are applied on count alone and you should adjust the grade if duration matters. And NCNS is counted here as an unexcused absence, which the rest of the dashboard does not do.'
+      + ' <b style="color:' + NAVY + '">Two limits worth knowing:</b> the tardiness bands count late days, not minutes, so adjust the grade if a few very long lates matter more than the count. And NCNS is counted here as an unexcused absence, which the rest of the dashboard does not do.'
       + '</div>'
       + pafStandardRef()
       + tbl('A. Performance objectives and results', rowsA)
@@ -4100,7 +4127,7 @@
       const suAll = aggregateShowupForDates(mo.dates);
       let y = 0, h = 0;
       ids.forEach(function(id){ const q = suAll[id]; if (q){ y += q.yes; h += q.happened; } });
-      const a = (M.ownId && _attLoaded) ? pafAttendance(M.ownId, clip.from, clip.end) : null;
+      const a = M.ownId ? pafAttendance(M.ownId, clip.from, clip.end) : null;
       const ran = M.logs.filter(function(l){ return (l.date||'').slice(0,7) === ym; }).length;
       const target = Math.round(MONTHLY_TARGET * clip.share * (M.scopeSize || 0));
       return { ym:ym, days: mo.dates.length,
@@ -4178,7 +4205,7 @@
       const mo = pafAgg(ym, M), clip = pafClip(ym, M);
       const dcs = mo.counts[M.id] || 0, target = Math.round(MONTHLY_TARGET * clip.share);
       const su  = aggregateShowupForDates(mo.dates)[M.id] || { yes:0, happened:0 };
-      const a   = _attLoaded ? pafAttendance(M.id, clip.from, clip.end) : null;
+      const a   = pafAttendance(M.id, clip.from, clip.end);
       return { ym:ym, days: mo.dates.length,
         share: clip.share, label: pafMonthLabel(ym, M),
         dcs:dcs, target:target, pct: target ? Math.round(dcs/target*100) : null,
@@ -4343,12 +4370,12 @@
         + '  Team booked DCs: ' + M.dcs + ', which is ' + M.dcsPerRepMonth.toFixed(1) + ' per rep per month\n'
         + '  Team show-up: ' + (M.suPct == null ? 'no resolved DCs' : M.suPct + '% (' + M.suYes + ' of ' + M.suHappened + ' resolved)') + '\n'
         + '  Coaching they ran: ' + M.sessions + ' session(s), of which ' + M.ownSessions + ' were with their own reps, reaching ' + M.coachedCount + ' of their ' + M.scopeSize + ' (' + M.coveragePct + '%)\n'
-        + '  Their own attendance: ' + (att.scheduled ? att.present + ' present, ' + att.late + ' late, ' + att.absent + ' absent, ' + att.ncns + ' NCNS across ' + att.scheduled + ' scheduled days' + (att.leave ? ', plus ' + att.leave + ' days of approved leave which must NOT be held against them' : '') : 'not on the roster feed, so it cannot be assessed here') + '\n'
+        + '  Their own attendance: ' + (att.scheduled ? att.present + ' present, ' + att.late + ' late (' + att.lateMin + ' minutes in total, 5-minute grace applied), ' + att.absent + ' absent, ' + att.ncns + ' NCNS across ' + att.scheduled + ' scheduled days' + (att.leave ? ', plus ' + att.leave + ' days of approved leave which must NOT be held against them' : '') : 'not on the roster feed, so it cannot be assessed here') + '\n'
         + '  The rest of the floor over the same months: show-up ' + (E.floorSuPct == null ? 'not measurable' : E.floorSuPct + '%')
           + ', productivity ' + (E.floorDcRate == null ? 'not measurable' : E.floorDcRate.toFixed(1) + ' DCs per rep per month') + '\n'
       : '  Booked DCs: ' + M.dcs + ' against a target of ' + M.target + ' (' + M.prodPct + '%)\n'
         + '  Show-up on their booked DCs: ' + (M.suPct == null ? 'no resolved DCs' : M.suPct + '% (' + M.suYes + ' of ' + M.suHappened + ' resolved)') + '\n'
-        + '  Attendance: ' + (att.scheduled ? att.present + ' present, ' + att.late + ' late, ' + att.absent + ' absent, ' + att.ncns + ' NCNS, ' + att.undertime + ' undertime across ' + att.scheduled + ' scheduled days' + (att.leave ? ', plus ' + att.leave + ' days of approved leave which must NOT be held against them' : '') : 'not available') + '\n'
+        + '  Attendance: ' + (att.scheduled ? att.present + ' present, ' + att.late + ' late (' + att.lateMin + ' minutes in total, 5-minute grace applied), ' + att.absent + ' absent, ' + att.ncns + ' NCNS, ' + att.undertime + ' undertime across ' + att.scheduled + ' scheduled days' + (att.leave ? ', plus ' + att.leave + ' days of approved leave which must NOT be held against them' : '') : 'not available') + '\n'
         + '  Standing on their team: ' + (E.rankDc ? 'ranked ' + E.rankDc + ' of ' + E.teamSize + ' for booked DCs (team average ' + E.teamDcAvg + ')' : 'not ranked')
         + (E.teamSuPct != null ? ', team show-up average ' + E.teamSuPct + '%' : '') + '\n';
 
